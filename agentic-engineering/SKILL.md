@@ -242,17 +242,50 @@ N. Verify: {quality_check}
 
 ## 9. AI-Native Backend
 
-Backends that serve agents have different requirements than backends that serve humans.
+All backend engineering fundamentals apply — then agent-specific patterns are layered on top.
+
+**Backend foundation (always required):**
 
 ```
-Agent-friendly API design:
-  ✓ Idempotent mutations (agents retry on network errors)
-  ✓ Async task pattern for operations > 5 seconds (submit → poll → webhook)
-  ✓ Session management (agents work across many calls)
-  ✓ Streaming for real-time output
-  ✓ Actionable error messages with retry strategy
-  ✓ Agent gateway: centralized auth, authz, rate limiting, circuit breakers
-  ✓ Rate limits per-agent (burst-aware), not just per-IP
+Architecture:    Controller → Service → Repository (strict separation)
+Auth:            JWT for user-authorized agents · API keys for service-to-service
+Validation:      Pydantic schemas at every endpoint boundary
+Security:        Parameterized SQL · Path validation · Security headers · Max body size
+Database:        Proper schema with indexes on FKs, WHERE columns, vector columns (ivfflat)
+Connection pools: DB pool + Redis pool — never new connection per request
+Graceful shutdown: Drain workers → close pools → flush logs
+```
+
+**Database schema for agent state:**
+```sql
+-- Core tables every agent backend needs
+CREATE TABLE agent_sessions (
+    id UUID PRIMARY KEY, user_id UUID NOT NULL REFERENCES users(id),
+    state VARCHAR(50) DEFAULT 'active', task TEXT,
+    tool_call_count INTEGER DEFAULT 0, total_cost_usd NUMERIC(10,6) DEFAULT 0,
+    expires_at TIMESTAMPTZ DEFAULT NOW() + INTERVAL '1 hour',
+    created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE TABLE agent_tasks (
+    id UUID PRIMARY KEY, session_id UUID REFERENCES agent_sessions(id),
+    status VARCHAR(50) DEFAULT 'pending', input JSONB, result JSONB,
+    attempt_count INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 3, callback_url TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE TABLE idempotency_keys (key VARCHAR(255) PRIMARY KEY, response_body JSONB, expires_at TIMESTAMPTZ);
+```
+
+**Agent-specific additions:**
+
+```
+Idempotency:   Idempotency-Key header on all mutations — agents retry on network errors
+Async tasks:   Submit → Poll → Webhook for operations > 5 seconds
+Sessions:      Track budget: max tool calls, max cost, TTL expiry
+Agent gateway: Auth · Authz · Rate limit · Circuit breaker — all centralized
+Rate limits:   Per-agent-id (burst-aware) not just per-IP
+Streaming:     Server-Sent Events for real-time agent output
+Errors:        Include retry strategy + next-step hint in every error response
+Background jobs: Expire stale sessions · Retry failed tasks · Cleanup idempotency keys
 ```
 
 ---
@@ -277,8 +310,8 @@ Agent-friendly API design:
 | Concern | Solution |
 |---------|----------|
 | Which model? | Haiku: classify/route · Sonnet: most tasks · Opus: plan/reason |
-| Reduce token cost | Prompt caching (`cache_control`) |
-| Scale knowledge | RAG with vector DB |
+| Reduce token cost | Prompt caching (`cache_control`) — 90% savings on cached tokens |
+| Scale knowledge | RAG with vector DB (pgvector/Pinecone) |
 | Handle long tasks | Async task queue + webhook callback |
 | Multiple agents | Orchestrator-Workers pattern |
 | Agent went rogue | Stopping conditions + human-in-the-loop |
@@ -286,3 +319,7 @@ Agent-friendly API design:
 | Consistent output | XML tags + few-shot examples + pre-fill assistant turn |
 | Agent retries broke data | Idempotency keys on all mutations |
 | Agent leaked user data | Session isolation + minimal permission grants |
+| SQL injection via agent input | Parameterized queries — never string interpolation |
+| Agent accessing wrong user data | Ownership check on every resource access |
+| Backend can't scale | Stateless API + Redis sessions + read replicas |
+| Jobs running twice (cron) | Distributed lock before executing background jobs |
